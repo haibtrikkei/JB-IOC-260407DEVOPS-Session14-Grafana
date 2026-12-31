@@ -1,0 +1,168 @@
+  name: CI/CD - Config Service (Docker Hub)
+
+  on:
+    push:
+      branches: ["main", "master"]
+      paths:
+        - 'config-service/**'
+        - '.github/workflows/ci_cd-config-service.yml'
+
+    pull_request:
+      branches: ["main", "master"]
+      paths:
+        - 'config-service/**'
+        - '.github/workflows/ci_cd-config-service.yml'
+
+    workflow_dispatch:
+
+  permissions:
+    contents: read
+
+  jobs:
+    # ========================================================
+    # GIAI ĐOẠN 0: KIỂM TRA THAY ĐỔI CODE
+    # ========================================================
+    check-changes:
+      name: Check Config Service Changes
+      runs-on: ubuntu-latest
+
+      outputs:
+        config-service: ${{ steps.filter.outputs.config-service }}
+
+      steps:
+        - name: Checkout source code
+          uses: actions/checkout@v4
+
+        - name: Detect changes
+          uses: dorny/paths-filter@v3
+          id: filter
+          with:
+            filters: |
+              config-service:
+                - 'config-service/**'
+                - '.github/workflows/ci_cd-config-service.yml'
+
+    # ========================================================
+    # GIAI ĐOẠN 1: CI (TEST, BUILD & PUSH DOCKER HUB)
+    # ========================================================
+    ci:
+      name: Build, Test & Push to Docker Hub
+      needs: check-changes
+
+      if: |
+        needs.check-changes.outputs.config-service == 'true' ||
+        github.event_name == 'workflow_dispatch'
+
+      runs-on: ubuntu-latest
+
+      steps:
+        - name: Checkout source code
+          uses: actions/checkout@v4
+
+        - name: Set up JDK 21
+          uses: actions/setup-java@v4
+          with:
+            java-version: '21'
+            distribution: 'temurin'
+            cache: gradle
+
+        - name: Grant execute permission for gradlew
+          run: chmod +x config-service/gradlew
+
+        - name: Run Unit & Integration Tests
+          working-directory: ./config-service
+          run: ./gradlew test
+
+        - name: Set up Docker Buildx
+          uses: docker/setup-buildx-action@v3
+
+        # Đăng nhập Docker Hub
+        - name: Log in to Docker Hub
+          uses: docker/login-action@v3
+          with:
+            username: ${{ secrets.DOCKERHUB_USERNAME }}
+            password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+        # Khởi tạo tên image
+        - name: Resolve Docker Hub Image Name
+          run: |
+            echo "IMAGE_NAME=${{ secrets.DOCKERHUB_USERNAME }}/jb260310-ss10-config-service" >> $GITHUB_ENV
+
+        # Build và Push image
+        - name: Build and Push Docker Image
+          uses: docker/build-push-action@v5
+          with:
+            context: ./config-service
+            file: ./config-service/Dockerfile
+            push: ${{ github.event_name != 'pull_request' }}
+            tags: |
+              ${{ env.IMAGE_NAME }}:latest
+              ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            cache-from: type=gha
+            cache-to: type=gha,mode=max
+
+    # ========================================================
+    # GIAI ĐOẠN 2: CD (DEPLOY LÊN VPS)
+    # ========================================================
+    cd:
+      name: Deploy to VPS
+      needs: [check-changes, ci]
+
+      if: |
+        always() &&
+        needs.check-changes.result == 'success' &&
+        needs.ci.result == 'success' &&
+        github.event_name != 'pull_request' &&
+        (
+          github.ref == 'refs/heads/main' ||
+          github.ref == 'refs/heads/master' ||
+          github.event_name == 'workflow_dispatch'
+        )
+
+      runs-on: ubuntu-latest
+
+      steps:
+        - name: Deploy Config Service to VPS
+          uses: appleboy/ssh-action@v1.0.3
+          with:
+            host: ${{ secrets.VPS_HOST }}
+            username: ${{ secrets.VPS_USERNAME }}
+            key: ${{ secrets.VPS_SSH_KEY }}
+            port: ${{ secrets.VPS_PORT || 22 }}
+
+            script: |
+              echo "=================================================="
+              echo ">>> DEPLOY CONFIG SERVICE"
+              echo "=================================================="
+              
+              DEPLOY_PATH="${{ secrets.DEPLOY_PATH || 'JB-IOC-260407DEVOPS-Session14-Grafana' }}"
+              
+              if [ ! -d "$DEPLOY_PATH" ]; then
+                echo "[1/4] Clone project..."
+                git clone https://github.com/haibtrikkei/JB-IOC-260407DEVOPS-Session14-Grafana.git "$DEPLOY_PATH"
+              fi
+              
+              cd "$DEPLOY_PATH"
+              
+              echo "[2/4] Sync source code..."
+              git fetch origin main || git fetch origin master
+              git reset --hard origin/main || git reset --hard origin/master
+              
+              echo "[Auth] Login Docker Hub..."
+              echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login \
+                -u "${{ secrets.DOCKERHUB_USERNAME }}" \
+                --password-stdin
+              
+              echo "[3/4] Pull Config Service image..."
+              docker compose pull config-service
+              
+              echo "[4/4] Restart Config Service..."
+              docker compose up -d --no-build config-service
+              
+              echo "=================================================="
+              echo ">>> DEPLOYMENT STATUS"
+              echo "=================================================="
+              
+              docker compose ps config-service
+              
+              echo ">>> DEPLOY CONFIG SERVICE SUCCESS!"

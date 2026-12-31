@@ -1,0 +1,203 @@
+  name: CI/CD - Order Service (Docker Hub)
+
+  on:
+    push:
+      branches: ["main", "master"]
+      paths:
+        - 'order-service/**'
+        - '.github/workflows/ci_cd-order-service.yml'
+
+    pull_request:
+      branches: ["main", "master"]
+      paths:
+        - 'order-service/**'
+        - '.github/workflows/ci_cd-order-service.yml'
+
+    workflow_dispatch:
+
+  permissions:
+    contents: read
+
+  jobs:
+    # ========================================================
+    # GIAI ĐOẠN 0: KIỂM TRA THAY ĐỔI CODE
+    # ========================================================
+    check-changes:
+      name: Check Order Service Changes
+      runs-on: ubuntu-latest
+
+      outputs:
+        order-service: ${{ steps.filter.outputs.order-service }}
+
+      steps:
+        - name: Checkout source code
+          uses: actions/checkout@v4
+
+        - name: Detect changes
+          uses: dorny/paths-filter@v3
+          id: filter
+          with:
+            filters: |
+              order-service:
+                - 'order-service/**'
+                - '.github/workflows/ci_cd-order-service.yml'
+
+    # ========================================================
+    # GIAI ĐOẠN 1: CI (TEST, BUILD & PUSH DOCKER HUB)
+    # ========================================================
+    ci:
+      name: Build, Test & Push to Docker Hub
+      needs: check-changes
+
+      if: |
+        needs.check-changes.outputs.order-service == 'true' ||
+        github.event_name == 'workflow_dispatch'
+
+      runs-on: ubuntu-latest
+
+      # PostgreSQL và Redis phục vụ kiểm thử
+      services:
+        postgres:
+          image: postgres:17-alpine
+          env:
+            POSTGRES_USER: postgres
+            POSTGRES_PASSWORD: '1234$'
+            POSTGRES_DB: order_db
+          ports:
+            - 5432:5432
+          options: >-
+            --health-cmd "pg_isready -U postgres -d order_db"
+            --health-interval 10s
+            --health-timeout 5s
+            --health-retries 5
+
+        redis:
+          image: redis:7-alpine
+          ports:
+            - 6379:6379
+          options: >-
+            --health-cmd "redis-cli ping"
+            --health-interval 10s
+            --health-timeout 5s
+            --health-retries 5
+
+      steps:
+        - name: Checkout source code
+          uses: actions/checkout@v4
+
+        - name: Set up JDK 21 (Eclipse Temurin)
+          uses: actions/setup-java@v4
+          with:
+            java-version: '21'
+            distribution: 'temurin'
+            cache: gradle
+
+        - name: Grant execute permission for gradlew
+          run: chmod +x order-service/gradlew
+
+        # Kiểm thử Unit Test và Integration Test
+        - name: Run Unit & Integration Tests
+          working-directory: ./order-service
+          env:
+            SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/order_db
+            SPRING_DATASOURCE_USERNAME: postgres
+            SPRING_DATASOURCE_PASSWORD: '1234$'
+            REDIS_HOST: localhost
+            REDIS_PORT: 6379
+            SPRING_DATA_REDIS_HOST: localhost
+            SPRING_DATA_REDIS_PORT: 6379
+          run: ./gradlew test
+
+        - name: Set up Docker Buildx
+          uses: docker/setup-buildx-action@v3
+
+        # Đăng nhập Docker Hub
+        - name: Log in to Docker Hub
+          uses: docker/login-action@v3
+          with:
+            username: ${{ secrets.DOCKERHUB_USERNAME }}
+            password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+        # Khởi tạo tên image
+        - name: Resolve Docker Hub Image Name
+          run: |
+            echo "IMAGE_NAME=${{ secrets.DOCKERHUB_USERNAME }}/jb260310-ss10-order-service" >> $GITHUB_ENV
+
+        # Build và Push image
+        - name: Build and Push Docker Image
+          uses: docker/build-push-action@v5
+          with:
+            context: ./order-service
+            file: ./order-service/Dockerfile
+            push: ${{ github.event_name != 'pull_request' }}
+            tags: |
+              ${{ env.IMAGE_NAME }}:latest
+              ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            cache-from: type=gha
+            cache-to: type=gha,mode=max
+
+    # ========================================================
+    # GIAI ĐOẠN 2: CD (DEPLOY LÊN VPS)
+    # ========================================================
+    cd:
+      name: Deploy Order Service to VPS
+      needs: [check-changes, ci]
+
+      if: |
+        always() &&
+        needs.check-changes.result == 'success' &&
+        needs.ci.result == 'success' &&
+        github.event_name != 'pull_request' &&
+        (
+          github.ref == 'refs/heads/main' ||
+          github.ref == 'refs/heads/master' ||
+          github.event_name == 'workflow_dispatch'
+        )
+
+      runs-on: ubuntu-latest
+
+      steps:
+        - name: Deploying Order Service to VPS
+          uses: appleboy/ssh-action@v1.0.3
+          with:
+            host: ${{ secrets.VPS_HOST }}
+            username: ${{ secrets.VPS_USERNAME }}
+            key: ${{ secrets.VPS_SSH_KEY }}
+            port: ${{ secrets.VPS_PORT || 22 }}
+
+            script: |
+              echo "=========================================================="
+              echo ">>> DEPLOY ORDER SERVICE (DOCKER HUB)"
+              echo "=========================================================="
+              
+              DEPLOY_PATH="${{ secrets.DEPLOY_PATH || 'JB-IOC-260407DEVOPS-Session14-Grafana' }}"
+              
+              if [ ! -d "$DEPLOY_PATH" ]; then
+                echo "[1/4] Clone project..."
+                git clone https://github.com/haibtrikkei/JB-IOC-260407DEVOPS-Session14-Grafana.git "$DEPLOY_PATH"
+              fi
+              
+              cd "$DEPLOY_PATH"
+              
+              echo "[2/4] Sync source code..."
+              git fetch origin main || git fetch origin master
+              git reset --hard origin/main || git reset --hard origin/master
+              
+              echo "[Auth] Login Docker Hub..."
+              echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login \
+                -u "${{ secrets.DOCKERHUB_USERNAME }}" \
+                --password-stdin
+              
+              echo "[3/4] Pull Order Service image..."
+              docker compose pull order-service
+              
+              echo "[4/4] Restart Order Service..."
+              docker compose up -d --no-build order-service
+              
+              echo "=========================================================="
+              echo ">>> ORDER SERVICE DEPLOYMENT STATUS"
+              echo "=========================================================="
+              
+              docker compose ps order-service
+              
+              echo ">>> DEPLOY ORDER SERVICE SUCCESS!"
